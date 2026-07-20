@@ -264,11 +264,6 @@ impl CodexThread {
         trace: Option<W3cTraceContext>,
         client_user_message_id: Option<String>,
     ) -> CodexResult<String> {
-        self.session
-            .services
-            .agent_control
-            .ensure_execution_capacity_for_op(self.session.thread_id(), &op)
-            .await?;
         self.io
             .submit_user_input_with_client_user_message_id(op, trace, client_user_message_id)
             .await

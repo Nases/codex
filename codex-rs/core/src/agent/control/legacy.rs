@@ -19,7 +19,6 @@ impl AgentControl {
             state.send_op(agent_id, Op::Shutdown {}).await
         };
         let _ = state.remove_thread(&agent_id).await;
-        self.forget_v2_residency(agent_id);
         self.state.release_spawned_thread(agent_id);
         result
     }
@@ -27,6 +26,17 @@ impl AgentControl {
     /// Mark `agent_id` as explicitly closed in persisted spawn-edge state, then shut down the
     /// agent and any live descendants reached from the in-memory tree.
     pub(crate) async fn close_agent(&self, agent_id: ThreadId) -> CodexResult<String> {
+        let known_agent = self.retire_agent(agent_id).await?;
+        match Box::pin(self.shutdown_agent_tree(agent_id)).await {
+            Err(CodexErr::ThreadNotFound(_)) | Err(CodexErr::InternalAgentDied) if known_agent => {
+                Ok(String::new())
+            }
+            result => result,
+        }
+    }
+
+    /// Close the persisted edge and release its spawn slot before shutdown completes.
+    pub(crate) async fn retire_agent(&self, agent_id: ThreadId) -> CodexResult<bool> {
         let state = self.upgrade()?;
         let known_agent = self.state.agent_metadata_for_thread(agent_id).is_some();
         match state.get_thread(agent_id).await {
@@ -62,12 +72,8 @@ impl AgentControl {
                 warn!("failed to inspect agent before close {agent_id}: {err}");
             }
         }
-        match Box::pin(self.shutdown_agent_tree(agent_id)).await {
-            Err(CodexErr::ThreadNotFound(_)) | Err(CodexErr::InternalAgentDied) if known_agent => {
-                Ok(String::new())
-            }
-            result => result,
-        }
+        self.state.release_spawned_thread(agent_id);
+        Ok(known_agent)
     }
 
     /// Shut down `agent_id` and any live descendants reachable from the in-memory spawn tree.

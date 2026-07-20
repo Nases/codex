@@ -1,4 +1,3 @@
-use super::message_tool::MessageDeliveryMode;
 use super::message_tool::SendMessageArgs;
 use super::message_tool::handle_message_string_tool;
 use super::*;
@@ -28,14 +27,9 @@ impl Handler {
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let arguments = function_arguments(invocation.payload.clone())?;
         let args: SendMessageArgs = parse_arguments(&arguments)?;
-        handle_message_string_tool(
-            invocation,
-            MessageDeliveryMode::QueueOnly,
-            args.target,
-            args.message,
-        )
-        .await
-        .map(boxed_tool_output)
+        handle_message_string_tool(invocation, args.target, args.message)
+            .await
+            .map(boxed_tool_output)
     }
 }
 

@@ -7,7 +7,6 @@ const AGENT_COMMUNICATION_TARGET: &str = "codex_otel.agent_communication";
 pub(crate) enum AgentCommunicationKind {
     Spawn,
     Message,
-    Followup,
     Result,
 }
 
@@ -16,7 +15,6 @@ impl AgentCommunicationKind {
         match self {
             Self::Spawn => "spawn",
             Self::Message => "message",
-            Self::Followup => "followup",
             Self::Result => "result",
         }
     }

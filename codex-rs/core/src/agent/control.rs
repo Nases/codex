@@ -49,13 +49,7 @@ use std::sync::Weak;
 use tokio::sync::watch;
 use tracing::warn;
 
-pub(crate) use self::execution::AgentExecutionGuard;
-use self::execution::AgentExecutionLimiter;
-use self::residency::V2Residency;
-
-mod execution;
 mod legacy;
-mod residency;
 mod spawn;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,8 +95,6 @@ pub(crate) struct AgentControl {
     /// `ThreadManagerState -> CodexThread -> Session -> SessionServices -> ThreadManagerState`.
     manager: Weak<ThreadManagerState>,
     state: Arc<AgentRegistry>,
-    v2_residency: Arc<V2Residency>,
-    agent_execution_limiter: Arc<AgentExecutionLimiter>,
     /// Session-scoped state shared by the root thread and every cloned sub-agent control handle.
     rollout_budget: Arc<RolloutBudget>,
 }
@@ -123,9 +115,8 @@ impl AgentControl {
         control
     }
 
-    pub(crate) fn with_session_id(mut self, session_id: SessionId, max_threads: usize) -> Self {
+    pub(crate) fn with_session_id(mut self, session_id: SessionId) -> Self {
         self.session_id = session_id;
-        self.agent_execution_limiter.initialize(max_threads);
         self
     }
 
@@ -144,21 +135,9 @@ impl AgentControl {
         input: Vec<UserInput>,
     ) -> CodexResult<String> {
         let state = self.upgrade()?;
-        self.ensure_execution_capacity_for_turn_start(agent_id, /*starts_turn*/ true)
-            .await?;
-        self.send_input_after_capacity_check(agent_id, &state, input)
-            .await
-    }
-
-    async fn send_input_after_capacity_check(
-        &self,
-        agent_id: ThreadId,
-        state: &Arc<ThreadManagerState>,
-        input: Vec<UserInput>,
-    ) -> CodexResult<String> {
         self.handle_thread_request_result(
             agent_id,
-            state,
+            &state,
             state.send_op(agent_id, input.into()).await,
         )
         .await
@@ -171,41 +150,12 @@ impl AgentControl {
         agent_communication_context: AgentCommunicationContext,
     ) -> CodexResult<String> {
         let state = self.upgrade()?;
-        self.ensure_execution_capacity_for_turn_start(agent_id, communication.trigger_turn)
-            .await?;
-        self.send_inter_agent_communication_after_capacity_check(
-            agent_id,
-            &state,
-            communication,
-            agent_communication_context,
-        )
-        .await
-    }
-
-    async fn send_inter_agent_communication_after_capacity_check(
-        &self,
-        agent_id: ThreadId,
-        state: &Arc<ThreadManagerState>,
-        communication: InterAgentCommunication,
-        context: AgentCommunicationContext,
-    ) -> CodexResult<String> {
-        self.submit_inter_agent_communication(agent_id, state, communication, context)
-            .await
-    }
-
-    async fn submit_inter_agent_communication(
-        &self,
-        agent_id: ThreadId,
-        state: &Arc<ThreadManagerState>,
-        communication: InterAgentCommunication,
-        context: AgentCommunicationContext,
-    ) -> CodexResult<String> {
         let communication_for_log =
             crate::agent_communication::logging_enabled().then(|| communication.clone());
         let result = self
             .handle_thread_request_result(
                 agent_id,
-                state,
+                &state,
                 state
                     .send_op(agent_id, Op::InterAgentCommunication { communication })
                     .await,
@@ -216,7 +166,7 @@ impl AgentControl {
         {
             crate::agent_communication::emit_agent_communication_send(
                 communication_id,
-                &context,
+                &agent_communication_context,
                 &communication,
                 agent_id,
             );
@@ -243,7 +193,6 @@ impl AgentControl {
     ) -> CodexResult<String> {
         if matches!(result, Err(CodexErr::InternalAgentDied)) {
             let _ = state.remove_thread(&agent_id).await;
-            self.forget_v2_residency(agent_id);
             self.state.release_spawned_thread(agent_id);
         }
         result

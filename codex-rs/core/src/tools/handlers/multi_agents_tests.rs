@@ -8,10 +8,8 @@ use crate::local_agent_graph_store_from_state_db;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use crate::session::turn_context::TurnContext;
-use crate::session_prefix::format_inter_agent_completion_message;
 use crate::thread_manager::thread_store_from_config;
 use crate::tools::context::ToolOutput;
-use crate::tools::handlers::multi_agents_v2::FollowupTaskHandler as FollowupTaskHandlerV2;
 use crate::tools::handlers::multi_agents_v2::InterruptAgentHandler;
 use crate::tools::handlers::multi_agents_v2::ListAgentsHandler as ListAgentsHandlerV2;
 use crate::tools::handlers::multi_agents_v2::SendMessageHandler as SendMessageHandlerV2;
@@ -56,7 +54,6 @@ use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::user_input::UserInput;
-use codex_state::DirectionalThreadSpawnEdgeStatus;
 use core_test_support::TempDirExt;
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
@@ -179,7 +176,6 @@ struct ListAgentsResult {
 #[derive(Debug, Deserialize)]
 struct ListedAgentResult {
     agent_name: String,
-    agent_status: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1387,89 +1383,7 @@ async fn multi_agent_v2_send_message_accepts_root_target_from_child() {
 }
 
 #[tokio::test]
-async fn multi_agent_v2_followup_task_rejects_root_target_from_child() {
-    let (mut session, mut turn) = make_session_and_context().await;
-    let manager = thread_manager();
-    let mut config = (*turn.config).clone();
-    config
-        .features
-        .enable(Feature::MultiAgentV2)
-        .expect("test config should allow feature update");
-    set_turn_config(&mut turn, config);
-    let root = manager
-        .start_thread((*turn.config).clone())
-        .await
-        .expect("root thread should start");
-    session.services.agent_control = manager.agent_control();
-    session.thread_id = root.thread_id;
-
-    let child_path = AgentPath::try_from("/root/worker").expect("agent path");
-    let child_thread_id = session
-        .services
-        .agent_control
-        .spawn_agent_with_metadata(
-            (*turn.config).clone(),
-            vec![UserInput::Text {
-                text: "inspect this repo".to_string(),
-                text_elements: Vec::new(),
-            }],
-            Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id: root.thread_id,
-                depth: 1,
-                agent_path: Some(child_path.clone()),
-                agent_nickname: None,
-                agent_role: None,
-            })),
-            crate::agent::control::SpawnAgentOptions::default(),
-        )
-        .await
-        .expect("worker spawn should succeed")
-        .thread_id;
-    session.thread_id = child_thread_id;
-    turn.session_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-        parent_thread_id: root.thread_id,
-        depth: 1,
-        agent_path: Some(child_path),
-        agent_nickname: None,
-        agent_role: None,
-    });
-
-    let Err(err) = FollowupTaskHandlerV2
-        .handle(invocation(
-            Arc::new(session),
-            Arc::new(turn),
-            "followup_task",
-            function_payload(json!({
-                "target": "/root",
-                "message": "run this",
-            })),
-        ))
-        .await
-    else {
-        panic!("followup_task should reject the root target");
-    };
-
-    assert_eq!(
-        err,
-        FunctionCallError::RespondToModel(
-            "Follow-up tasks can't target the root agent".to_string()
-        )
-    );
-    let root_ops = manager
-        .captured_ops()
-        .into_iter()
-        .filter_map(|(id, op)| (id == root.thread_id).then_some(op))
-        .collect::<Vec<_>>();
-    assert!(!root_ops.iter().any(|op| matches!(op, Op::Interrupt)));
-    assert!(
-        !root_ops
-            .iter()
-            .any(|op| matches!(op, Op::InterAgentCommunication { .. }))
-    );
-}
-
-#[tokio::test]
-async fn multi_agent_v2_list_agents_returns_completed_status() {
+async fn multi_agent_v2_list_agents_omits_completed_agents() {
     let (mut session, mut turn) = make_session_and_context().await;
     let manager = thread_manager();
     let root = manager
@@ -1543,13 +1457,7 @@ async fn multi_agent_v2_list_agents_returns_completed_status() {
         .iter()
         .map(|agent| agent.agent_name.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(agent_names, vec!["/root", "/root/worker"]);
-    let worker = result
-        .agents
-        .iter()
-        .find(|agent| agent.agent_name == "/root/worker")
-        .expect("worker agent should be listed");
-    assert_eq!(worker.agent_status, json!({"completed": "done"}));
+    assert_eq!(agent_names, vec!["/root"]);
     assert_eq!(success, Some(true));
 }
 
@@ -1698,7 +1606,7 @@ async fn multi_agent_v2_list_agents_omits_closed_agents() {
 }
 
 #[tokio::test]
-async fn multi_agent_v2_list_agents_keeps_interrupted_resident_agents() {
+async fn multi_agent_v2_list_agents_keeps_agents_until_interrupt_completes() {
     let (mut session, mut turn) = make_session_and_context().await;
     let manager = thread_manager();
     let root = manager
@@ -1897,215 +1805,6 @@ async fn multi_agent_v2_send_message_rejects_interrupt_parameter() {
                 && communication.encrypted_content.as_deref() == Some("continue")
                 && !communication.trigger_turn
     )));
-}
-
-#[tokio::test]
-async fn multi_agent_v2_followup_task_completion_notifies_parent_on_every_turn() {
-    let (mut session, mut turn) = make_session_and_context().await;
-    let manager = thread_manager();
-    let mut config = turn.config.as_ref().clone();
-    let _ = config.features.enable(Feature::MultiAgentV2);
-    set_turn_config(&mut turn, config);
-    let root = manager
-        .start_thread((*turn.config).clone())
-        .await
-        .expect("root thread should start");
-    // Production spawn_agent calls happen after the parent turn has resolved
-    // and stored its runtime; mirror that before using the synthetic handler.
-    root.thread.session.new_default_turn().await;
-    session.services.agent_control = manager.agent_control();
-    session.thread_id = root.thread_id;
-    let session = Arc::new(session);
-    let turn = Arc::new(turn);
-
-    SpawnAgentHandlerV2::default()
-        .handle(invocation(
-            session.clone(),
-            turn.clone(),
-            "spawn_agent",
-            function_payload(json!({
-                "message": "boot worker",
-                "task_name": "worker"
-            })),
-        ))
-        .await
-        .expect("spawn worker");
-    let agent_id = session
-        .services
-        .agent_control
-        .resolve_agent_reference(session.thread_id, &turn.session_source, "worker")
-        .await
-        .expect("worker should resolve");
-    let thread = manager
-        .get_thread(agent_id)
-        .await
-        .expect("worker thread should exist");
-    let worker_path = AgentPath::try_from("/root/worker").expect("worker path");
-
-    let first_turn = thread.session.new_default_turn().await;
-    thread
-        .session
-        .send_event(
-            first_turn.as_ref(),
-            EventMsg::TurnComplete(TurnCompleteEvent {
-                turn_id: first_turn.sub_id.clone(),
-                started_at: None,
-                last_agent_message: Some("first done".to_string()),
-                error: None,
-                completed_at: None,
-                duration_ms: None,
-                time_to_first_token_ms: None,
-            }),
-        )
-        .await;
-
-    FollowupTaskHandlerV2
-        .handle(invocation(
-            session,
-            turn,
-            "followup_task",
-            function_payload(json!({
-                "target": agent_id.to_string(),
-                "message": "continue",
-            })),
-        ))
-        .await
-        .expect("followup_task should succeed");
-
-    assert!(manager.captured_ops().iter().any(|(id, op)| {
-        *id == agent_id
-            && matches!(
-                op,
-                Op::InterAgentCommunication { communication }
-                    if communication.author == AgentPath::root()
-                        && communication.recipient == worker_path
-                        && communication.encrypted_content.as_deref() == Some("continue")
-                        && communication.trigger_turn
-            )
-    }));
-
-    let second_turn = thread.session.new_default_turn().await;
-    thread
-        .session
-        .send_event(
-            second_turn.as_ref(),
-            EventMsg::TurnComplete(TurnCompleteEvent {
-                turn_id: second_turn.sub_id.clone(),
-                started_at: None,
-                last_agent_message: Some("second done".to_string()),
-                error: None,
-                completed_at: None,
-                duration_ms: None,
-                time_to_first_token_ms: None,
-            }),
-        )
-        .await;
-
-    let first_notification = format_inter_agent_completion_message(
-        AgentPath::root(),
-        worker_path.clone(),
-        &AgentStatus::Completed(Some("first done".to_string())),
-    )
-    .expect("completed status should render");
-    let second_notification = format_inter_agent_completion_message(
-        AgentPath::root(),
-        worker_path.clone(),
-        &AgentStatus::Completed(Some("second done".to_string())),
-    )
-    .expect("completed status should render");
-
-    let notifications = timeout(Duration::from_secs(5), async {
-        loop {
-            let notifications = manager
-                .captured_ops()
-                .into_iter()
-                .filter_map(|(id, op)| {
-                    (id == root.thread_id)
-                        .then_some(op)
-                        .and_then(|op| match op {
-                            Op::InterAgentCommunication { communication }
-                                if communication.author == worker_path
-                                    && communication.recipient == AgentPath::root()
-                                    && communication.other_recipients.is_empty()
-                                    && !communication.trigger_turn =>
-                            {
-                                Some(communication.content)
-                            }
-                            _ => None,
-                        })
-                })
-                .collect::<Vec<_>>();
-            let first_count = notifications
-                .iter()
-                .filter(|message| **message == first_notification)
-                .count();
-            let second_count = notifications
-                .iter()
-                .filter(|message| **message == second_notification)
-                .count();
-            if first_count == 1 && second_count == 1 {
-                break notifications;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("parent should receive one completion notification per child turn");
-
-    assert_eq!(notifications.len(), 2);
-}
-
-#[tokio::test]
-async fn multi_agent_v2_followup_task_rejects_legacy_items_field() {
-    let (mut session, mut turn) = make_session_and_context().await;
-    let manager = thread_manager();
-    let root = manager
-        .start_thread((*turn.config).clone())
-        .await
-        .expect("root thread should start");
-    session.services.agent_control = manager.agent_control();
-    session.thread_id = root.thread_id;
-    let mut config = turn.config.as_ref().clone();
-    let _ = config.features.enable(Feature::MultiAgentV2);
-    set_turn_config(&mut turn, config);
-    let session = Arc::new(session);
-    let turn = Arc::new(turn);
-
-    SpawnAgentHandlerV2::default()
-        .handle(invocation(
-            session.clone(),
-            turn.clone(),
-            "spawn_agent",
-            function_payload(json!({
-                "message": "boot worker",
-                "task_name": "worker"
-            })),
-        ))
-        .await
-        .expect("spawn worker");
-    let agent_id = session
-        .services
-        .agent_control
-        .resolve_agent_reference(session.thread_id, &turn.session_source, "worker")
-        .await
-        .expect("worker should resolve");
-    let invocation = invocation(
-        session,
-        turn,
-        "followup_task",
-        function_payload(json!({
-            "target": agent_id.to_string(),
-            "items": [{"type": "text", "text": "continue"}],
-        })),
-    );
-
-    let Err(err) = FollowupTaskHandlerV2.handle(invocation).await else {
-        panic!("legacy items field should be rejected in v2");
-    };
-    let FunctionCallError::RespondToModel(message) = err else {
-        panic!("legacy items field should surface as a model-facing error");
-    };
-    assert!(message.contains("unknown field `items`"));
 }
 
 #[tokio::test]
@@ -3834,11 +3533,11 @@ async fn multi_agent_v2_interrupt_agent_accepts_task_name_target() {
     manager
         .get_thread(agent_id)
         .await
-        .expect("worker should remain resident");
+        .expect("worker should remain active");
     manager
         .get_thread(child_id)
         .await
-        .expect("child should remain resident");
+        .expect("child should remain active");
     let ops = manager.captured_ops();
     assert!(
         ops.iter()
@@ -3851,116 +3550,6 @@ async fn multi_agent_v2_interrupt_agent_accepts_task_name_target() {
         !ops.iter()
             .any(|(thread_id, op)| *thread_id == child_id && matches!(op, Op::Interrupt))
     );
-}
-
-#[tokio::test]
-async fn multi_agent_v2_interrupt_agent_accepts_unloaded_task_name_target() {
-    let (mut session, mut turn) = make_session_and_context().await;
-    let mut config = (*turn.config).clone();
-    config.multi_agent_v2.max_concurrent_threads_per_session = 2;
-    config
-        .features
-        .enable(Feature::MultiAgentV2)
-        .expect("test config should allow feature update");
-    config
-        .features
-        .enable(Feature::Sqlite)
-        .expect("test config should allow sqlite");
-    let state_db = init_state_db(&config)
-        .await
-        .expect("sqlite state db should initialize");
-    let manager = ThreadManager::with_models_provider_home_and_state_for_tests(
-        CodexAuth::from_api_key("dummy"),
-        config.model_provider.clone(),
-        config.codex_home.to_path_buf(),
-        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
-        Some(state_db.clone()),
-    );
-    let root = manager
-        .start_thread(config.clone())
-        .await
-        .expect("root thread should start");
-    session.services.agent_control = manager.agent_control();
-    session.thread_id = root.thread_id;
-    set_turn_config(&mut turn, config.clone());
-
-    let session = Arc::new(session);
-    let turn = Arc::new(turn);
-    SpawnAgentHandlerV2::default()
-        .handle(invocation(
-            session.clone(),
-            turn.clone(),
-            "spawn_agent",
-            function_payload(json!({
-                "message": "inspect this repo",
-                "task_name": "worker"
-            })),
-        ))
-        .await
-        .expect("spawn_agent should succeed");
-
-    let agent_id = session
-        .services
-        .agent_control
-        .resolve_agent_reference(session.thread_id, &turn.session_source, "worker")
-        .await
-        .expect("worker path should resolve");
-    let stale_thread = manager
-        .remove_thread(&agent_id)
-        .await
-        .expect("worker thread should be loaded before removal");
-    stale_thread
-        .submit(Op::Shutdown {})
-        .await
-        .expect("removed worker thread should still accept shutdown");
-    stale_thread.wait_until_terminated().await;
-
-    let output = InterruptAgentHandler
-        .handle(invocation(
-            session.clone(),
-            turn.clone(),
-            "interrupt_agent",
-            function_payload(json!({"target": "worker"})),
-        ))
-        .await
-        .expect("interrupt_agent should accept unloaded v2 task names");
-    let (content, success) = expect_text_output(output);
-    let result: InterruptAgentResult =
-        serde_json::from_str(&content).expect("interrupt_agent result should be json");
-    assert_eq!(result.previous_status, AgentStatus::NotFound);
-    assert_eq!(success, Some(true));
-
-    let open_children = state_db
-        .list_thread_spawn_children_with_status(
-            root.thread_id,
-            DirectionalThreadSpawnEdgeStatus::Open,
-        )
-        .await
-        .expect("open children should load");
-    assert_eq!(open_children, vec![agent_id]);
-    let closed_children = state_db
-        .list_thread_spawn_children_with_status(
-            root.thread_id,
-            DirectionalThreadSpawnEdgeStatus::Closed,
-        )
-        .await
-        .expect("closed children should load");
-    assert_eq!(closed_children, Vec::<ThreadId>::new());
-
-    let output = ListAgentsHandlerV2
-        .handle(invocation(
-            session.clone(),
-            turn.clone(),
-            "list_agents",
-            function_payload(json!({})),
-        ))
-        .await
-        .expect("list_agents should succeed");
-    let (content, _) = expect_text_output(output);
-    let result: ListAgentsResult =
-        serde_json::from_str(&content).expect("list_agents result should be json");
-    assert_eq!(result.agents.len(), 1);
-    assert_eq!(result.agents[0].agent_name, "/root");
 }
 
 #[tokio::test]

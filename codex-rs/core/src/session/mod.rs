@@ -1812,6 +1812,10 @@ impl Session {
             return;
         }
 
+        let control = self.services.agent_control.clone();
+        if let Err(err) = control.retire_agent(self.thread_id).await {
+            debug!("failed to retire completed agent {}: {err}", self.thread_id);
+        }
         self.forward_child_completion_to_parent(
             turn_context,
             *parent_thread_id,
@@ -1819,6 +1823,10 @@ impl Session {
             status,
         )
         .await;
+        let child_thread_id = self.thread_id;
+        tokio::spawn(async move {
+            let _ = control.shutdown_agent_tree(child_thread_id).await;
+        });
     }
 
     /// Sends the standard completion envelope from a spawned MultiAgentV2 child to its parent.

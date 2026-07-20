@@ -342,47 +342,6 @@ fn send_message_tool_requires_message_and_has_no_output_schema() {
 }
 
 #[test]
-fn followup_task_tool_requires_message_and_has_no_output_schema() {
-    let ToolSpec::Function(ResponsesApiTool {
-        name,
-        description,
-        parameters,
-        output_schema,
-        ..
-    }) = create_followup_task_tool()
-    else {
-        panic!("followup_task should be a function tool");
-    };
-    assert_eq!(name, "followup_task");
-    assert_eq!(
-        description,
-        "Send a follow-up task to an existing non-root target agent and trigger a turn if it is idle. If the target is already running, deliver the task promptly at message boundaries while sampling, or after the pending tool call completes."
-    );
-    assert_eq!(
-        parameters.schema_type,
-        Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::Object))
-    );
-    let properties = parameters
-        .properties
-        .as_ref()
-        .expect("followup_task should use object params");
-    assert!(properties.contains_key("target"));
-    assert!(properties.contains_key("message"));
-    assert_eq!(
-        properties
-            .get("message")
-            .and_then(|schema| schema.encrypted),
-        Some(true)
-    );
-    assert!(!properties.contains_key("items"));
-    assert_eq!(
-        parameters.required.as_ref(),
-        Some(&vec!["target".to_string(), "message".to_string()])
-    );
-    assert_eq!(output_schema, None);
-}
-
-#[test]
 fn wait_agent_tool_v2_uses_timeout_only_summary_output() {
     let ToolSpec::Function(ResponsesApiTool {
         description,

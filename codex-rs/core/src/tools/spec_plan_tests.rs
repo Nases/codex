@@ -1175,7 +1175,6 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
         "close_agent",
         "interrupt_agent",
         "send_message",
-        "followup_task",
         "assign_task",
         "list_agents",
     ]);
@@ -1226,7 +1225,6 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
     v2.assert_visible_lacks(&[
         "spawn_agent",
         "send_message",
-        "followup_task",
         "wait_agent",
         "interrupt_agent",
         "list_agents",
@@ -1238,7 +1236,6 @@ async fn multi_agent_feature_selects_one_agent_tool_family() {
     for tool_name in [
         "spawn_agent",
         "send_message",
-        "followup_task",
         "wait_agent",
         "interrupt_agent",
         "list_agents",
@@ -1312,7 +1309,7 @@ async fn multi_agent_v2_message_schemas_are_encrypted() {
     let ToolSpec::Namespace(namespace) = plan.visible_spec(MULTI_AGENT_V2_NAMESPACE) else {
         panic!("expected {MULTI_AGENT_V2_NAMESPACE} namespace");
     };
-    for tool_name in ["spawn_agent", "send_message", "followup_task"] {
+    for tool_name in ["spawn_agent", "send_message"] {
         let Some(ResponsesApiNamespaceTool::Function(tool)) = namespace.tools.iter().find(|tool| {
             matches!(
                 tool,
@@ -1421,7 +1418,6 @@ async fn multi_agent_v2_can_use_configured_tool_namespace() {
     for tool_name in [
         "spawn_agent",
         "send_message",
-        "followup_task",
         "wait_agent",
         "interrupt_agent",
         "list_agents",
@@ -1512,7 +1508,6 @@ async fn code_mode_only_can_expose_namespaced_multi_agent_v2_as_normal_tools() {
     for tool_name in [
         "spawn_agent",
         "send_message",
-        "followup_task",
         "wait_agent",
         "interrupt_agent",
         "list_agents",
