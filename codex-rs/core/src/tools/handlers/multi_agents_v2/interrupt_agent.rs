@@ -1,5 +1,6 @@
 use super::*;
 use crate::tools::handlers::multi_agents_spec::create_interrupt_agent_tool_v2;
+use codex_protocol::error::CodexErr;
 use codex_tools::ToolSpec;
 
 pub(crate) struct Handler;
@@ -65,6 +66,10 @@ async fn handle_interrupt_agent(
         .interrupt_agent(agent_id)
         .await
         .map_err(|err| collab_agent_error(agent_id, err))?;
+    match session.services.agent_control.close_agent(agent_id).await {
+        Ok(_) | Err(CodexErr::ThreadNotFound(_)) | Err(CodexErr::InternalAgentDied) => {}
+        Err(err) => return Err(collab_agent_error(agent_id, err)),
+    }
     emit_sub_agent_activity(
         &session,
         &turn,

@@ -1606,7 +1606,7 @@ async fn multi_agent_v2_list_agents_omits_closed_agents() {
 }
 
 #[tokio::test]
-async fn multi_agent_v2_list_agents_keeps_agents_until_interrupt_completes() {
+async fn multi_agent_v2_list_agents_removes_agent_after_interrupt_completes() {
     let (mut session, mut turn) = make_session_and_context().await;
     let manager = thread_manager();
     let root = manager
@@ -1641,13 +1641,6 @@ async fn multi_agent_v2_list_agents_keeps_agents_until_interrupt_completes() {
         .resolve_agent_reference(session.thread_id, &turn.session_source, "worker")
         .await
         .expect("worker path should resolve");
-    let agent_path = session
-        .services
-        .agent_control
-        .get_agent_metadata(agent_id)
-        .expect("worker metadata should exist")
-        .agent_path
-        .expect("worker path should exist");
     let interrupt_output = InterruptAgentHandler
         .handle(invocation(
             session.clone(),
@@ -1658,6 +1651,7 @@ async fn multi_agent_v2_list_agents_keeps_agents_until_interrupt_completes() {
         .await
         .expect("interrupt_agent should succeed");
     let _ = expect_text_output(interrupt_output);
+    assert!(manager.get_thread(agent_id).await.is_err());
 
     let output = ListAgentsHandlerV2
         .handle(invocation(
@@ -1672,9 +1666,8 @@ async fn multi_agent_v2_list_agents_keeps_agents_until_interrupt_completes() {
     let result: ListAgentsResult =
         serde_json::from_str(&content).expect("list_agents result should be json");
 
-    assert_eq!(result.agents.len(), 2);
+    assert_eq!(result.agents.len(), 1);
     assert_eq!(result.agents[0].agent_name, "/root");
-    assert_eq!(result.agents[1].agent_name, agent_path.as_str());
 }
 
 #[tokio::test]
@@ -3460,6 +3453,7 @@ async fn multi_agent_v2_interrupt_agent_accepts_task_name_target() {
         .features
         .enable(Feature::MultiAgentV2)
         .expect("test config should allow feature update");
+    config.multi_agent_v2.max_concurrent_threads_per_session = 3;
     set_turn_config(&mut turn, config);
 
     let session = Arc::new(session);
@@ -3521,35 +3515,60 @@ async fn multi_agent_v2_interrupt_agent_accepts_task_name_target() {
         serde_json::from_str(&content).expect("interrupt_agent result should be json");
     assert_ne!(result.previous_status, AgentStatus::NotFound);
     assert_eq!(success, Some(true));
-    assert_eq!(
+    assert!(
         session
             .services
             .agent_control
             .resolve_agent_reference(session.thread_id, &turn.session_source, "worker")
             .await
-            .expect("worker path should remain resolvable"),
-        agent_id
+            .is_err()
     );
-    manager
-        .get_thread(agent_id)
+    assert!(manager.get_thread(agent_id).await.is_err());
+    assert!(manager.get_thread(child_id).await.is_err());
+
+    SpawnAgentHandlerV2::default()
+        .handle(invocation(
+            session.clone(),
+            turn.clone(),
+            "spawn_agent",
+            function_payload(json!({
+                "message": "inspect a replacement task",
+                "task_name": "worker"
+            })),
+        ))
         .await
-        .expect("worker should remain active");
-    manager
-        .get_thread(child_id)
+        .expect("interrupt_agent should release slots and the task path");
+    let replacement_id = session
+        .services
+        .agent_control
+        .resolve_agent_reference(session.thread_id, &turn.session_source, "worker")
         .await
-        .expect("child should remain active");
+        .expect("replacement worker path should resolve");
+    assert_ne!(replacement_id, agent_id);
+
     let ops = manager.captured_ops();
     assert!(
         ops.iter()
             .any(|(thread_id, op)| *thread_id == agent_id && matches!(op, Op::Interrupt))
     );
-    assert!(!ops.iter().any(|(thread_id, op)| {
-        (*thread_id == agent_id || *thread_id == child_id) && matches!(op, Op::Shutdown)
-    }));
+    assert!(
+        ops.iter()
+            .any(|(thread_id, op)| *thread_id == agent_id && matches!(op, Op::Shutdown))
+    );
+    assert!(
+        ops.iter()
+            .any(|(thread_id, op)| *thread_id == child_id && matches!(op, Op::Shutdown))
+    );
     assert!(
         !ops.iter()
             .any(|(thread_id, op)| *thread_id == child_id && matches!(op, Op::Interrupt))
     );
+    session
+        .services
+        .agent_control
+        .close_agent(replacement_id)
+        .await
+        .expect("replacement worker should close");
 }
 
 #[tokio::test]
