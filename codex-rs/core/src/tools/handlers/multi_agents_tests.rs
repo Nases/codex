@@ -1812,6 +1812,7 @@ async fn multi_agent_v2_interrupted_turn_does_not_notify_parent() {
     session.thread_id = root.thread_id;
     let mut config = turn.config.as_ref().clone();
     let _ = config.features.enable(Feature::MultiAgentV2);
+    config.multi_agent_v2.max_concurrent_threads_per_session = 2;
     set_turn_config(&mut turn, config);
     let session = Arc::new(session);
     let turn = Arc::new(turn);
@@ -1853,6 +1854,41 @@ async fn multi_agent_v2_interrupted_turn_does_not_notify_parent() {
             }),
         )
         .await;
+    assert!(
+        session
+            .services
+            .agent_control
+            .get_agent_metadata(agent_id)
+            .is_none(),
+        "an aborted one-shot agent should release its slot immediately",
+    );
+
+    SpawnAgentHandlerV2::default()
+        .handle(invocation(
+            session.clone(),
+            turn.clone(),
+            "spawn_agent",
+            function_payload(json!({
+                "message": "boot replacement worker",
+                "task_name": "worker"
+            })),
+        ))
+        .await
+        .expect("an aborted one-shot agent should release its slot and task path");
+    let replacement_id = session
+        .services
+        .agent_control
+        .resolve_agent_reference(session.thread_id, &turn.session_source, "worker")
+        .await
+        .expect("replacement worker should resolve");
+    assert_ne!(replacement_id, agent_id);
+    timeout(Duration::from_secs(1), async {
+        while manager.get_thread(agent_id).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("aborted worker should shut down");
 
     let notifications = manager
         .captured_ops()
@@ -1875,6 +1911,12 @@ async fn multi_agent_v2_interrupted_turn_does_not_notify_parent() {
         .collect::<Vec<_>>();
 
     assert_eq!(notifications, Vec::<String>::new());
+    session
+        .services
+        .agent_control
+        .close_agent(replacement_id)
+        .await
+        .expect("replacement worker should close");
 }
 
 #[tokio::test]

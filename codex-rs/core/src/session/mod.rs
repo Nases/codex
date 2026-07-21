@@ -1772,7 +1772,7 @@ impl Session {
         }
     }
 
-    /// Forwards terminal turn events from spawned MultiAgentV2 children to their direct parent.
+    /// Retires completed or interrupted MultiAgentV2 children and forwards final outcomes.
     async fn maybe_notify_parent_of_terminal_turn(
         &self,
         turn_context: &TurnContext,
@@ -1808,7 +1808,8 @@ impl Session {
                 status
             }
         };
-        if !is_final(&status) {
+        let should_notify_parent = is_final(&status);
+        if !should_notify_parent && !matches!(status, AgentStatus::Interrupted) {
             return;
         }
 
@@ -1816,13 +1817,15 @@ impl Session {
         if let Err(err) = control.retire_agent(self.thread_id).await {
             debug!("failed to retire completed agent {}: {err}", self.thread_id);
         }
-        self.forward_child_completion_to_parent(
-            turn_context,
-            *parent_thread_id,
-            child_agent_path,
-            status,
-        )
-        .await;
+        if should_notify_parent {
+            self.forward_child_completion_to_parent(
+                turn_context,
+                *parent_thread_id,
+                child_agent_path,
+                status,
+            )
+            .await;
+        }
         let child_thread_id = self.thread_id;
         tokio::spawn(async move {
             let _ = control.shutdown_agent_tree(child_thread_id).await;
